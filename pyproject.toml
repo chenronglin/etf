@@ -1,0 +1,10 @@
+[project]
+name = "etf"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mplfinance>=0.12.10b0",
+    "pandas>=2.0",
+]
