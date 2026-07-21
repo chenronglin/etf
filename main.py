@@ -1,19 +1,16 @@
-"""从东方财富获取 ETF 行情，并生成日、周、月 K 线图片。"""
+"""通过 AkShare 获取 ETF 行情，并生成日、周、月 K 线图片。"""
 
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import sys
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 # 服务器或定时任务通常没有图形桌面，因此必须在导入 pyplot/mplfinance 前使用
@@ -25,6 +22,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import mplfinance as mpf
 import pandas as pd
+import akshare as ak
+from curl_cffi.requests import Session
 from matplotlib import font_manager
 from matplotlib.ft2font import FT2Font
 from matplotlib.lines import Line2D
@@ -32,9 +31,6 @@ from matplotlib.text import Text
 from matplotlib.ticker import FuncFormatter
 
 
-# 东方财富历史 K 线接口及固定令牌。令牌是该公开接口的必填参数。
-API_URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
-API_TOKEN = "fa5fd1943c7b386f172d6893dbfba10b"
 SHANGHAI_TIMEZONE = ZoneInfo("Asia/Shanghai")
 
 # 主图均线颜色固定下来，便于在日、周、月三张图之间快速比较。
@@ -49,10 +45,10 @@ MA_COLORS = {
 
 @dataclass(frozen=True)
 class PeriodConfig:
-    """描述一种 K 线周期的接口参数和绘图范围。"""
+    """描述一种 K 线周期的本地聚合规则和绘图范围。"""
 
     file_name: str
-    klt: int
+    resample_rule: str | None
     display_name: str
     display_years: int
     required_years: int
@@ -60,12 +56,27 @@ class PeriodConfig:
 
 
 # 展示范围特意比最低要求多一年：日线约 2 年、周线约 4 年、月线约 6 年，
-# 从而明确满足日线 1 年以上、周线 3 年以上、月线 5 年以上的要求。
+# 从而明确满足日线 1 年以上、周线 3 年以上、月线 5 年以上的要求。周线以
+# 周五为周期边界，月线以自然月为周期边界，实际索引使用周期内最后交易日。
 PERIODS = (
-    PeriodConfig("d.png", 101, "日", 2, 1, "%Y-%m-%d"),
-    PeriodConfig("w.png", 102, "周", 4, 3, "%Y-%m"),
-    PeriodConfig("m.png", 103, "月", 6, 5, "%Y-%m"),
+    PeriodConfig("d.png", None, "日", 2, 1, "%Y-%m-%d"),
+    PeriodConfig("w.png", "W-FRI", "周", 4, 3, "%Y-%m"),
+    PeriodConfig("m.png", "ME", "月", 6, 5, "%Y-%m"),
 )
+
+# 新浪日行情接口一次返回完整历史。截取最近 12 年既能覆盖月线 6 年展示区间，
+# 也为月线 MA60 额外保留约 6 年预热数据，同时避免处理无关的过早历史。
+DATA_LOOKBACK_YEARS = 12
+
+# fund_etf_hist_sina 返回小写英文列名；后续绘图统一使用 mplfinance 常见字段名。
+SINA_COLUMN_MAPPING = {
+    "date": "Date",
+    "open": "Open",
+    "close": "Close",
+    "high": "High",
+    "low": "Low",
+    "volume": "Volume",
+}
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -87,125 +98,121 @@ def validate_code(code: str) -> str:
     return normalized_code
 
 
-def get_market_id(code: str) -> str:
-    """根据证券代码判断东方财富接口所需的市场编号。
+def get_sina_symbol(code: str) -> str:
+    """把六位证券代码转换为新浪接口要求的带市场前缀代码。"""
 
-    ETF 常见规则为：5 开头在上海证券交易所，1 开头在深圳证券交易所。
-    这里同时兼容其他沪深证券代码，便于接口在更多代码上正常工作。
-    """
-
-    if code.startswith(("5", "6", "9")):
-        return "1"
-    if code.startswith(("0", "1", "2", "3", "4", "8")):
-        return "0"
-    raise ValueError(f"无法识别基金代码 {code} 所属的沪深市场")
+    # 沪市 ETF 通常以 5 开头；同时兼容沪市股票及其他沪市证券代码。其余常见
+    # ETF 和股票代码按深市处理，与程序原先的沪深市场判断规则保持一致。
+    market_prefix = "sh" if code.startswith(("5", "6", "9")) else "sz"
+    return f"{market_prefix}{code}"
 
 
-def build_request_url(code: str, klt: int) -> str:
-    """按照指定字段和前复权方式构造不抽样的完整行情请求地址。
+def add_derived_market_columns(frame: pd.DataFrame) -> pd.DataFrame:
+    """根据 OHLCV 补齐原新浪接口未提供的辅助行情字段。"""
 
-    东方财富的 smplmt 参数并不是单纯截取最近若干条：当完整历史超过该数量时，
-    服务端会在整个时间范围内抽样。历史较长的 ETF 因此会把日线压缩成近似周线，
-    严重改变 K 线形态。这里改用 lmt 获取完整历史，再由本地代码截取展示范围。
-    """
-
-    query = {
-        "secid": f"{get_market_id(code)}.{code}",
-        "ut": API_TOKEN,
-        "fields1": "f1,f2,f3,f4,f5,f6",
-        "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
-        "klt": str(klt),
-        "fqt": "1",
-        "beg": "0",
-        "end": "20500101",
-        "lmt": "1000000",
-    }
-    return f"{API_URL}?{urlencode(query)}"
+    result = frame.copy()
+    previous_close = result["Close"].shift(1).replace(0, pd.NA)
+    result["Amount"] = float("nan")
+    result["Amplitude"] = (result["High"] - result["Low"]) / previous_close * 100
+    result["PctChange"] = result["Close"].pct_change(fill_method=None) * 100
+    result["Change"] = result["Close"].diff()
+    result["Turnover"] = float("nan")
+    return result
 
 
-def request_json(url: str, retry_count: int = 3) -> dict[str, Any]:
-    """请求并解析 JSON；对偶发的网络错误进行有限次数重试。"""
+def fetch_daily_kline_data(
+    direct_session: Session,
+    code: str,
+    retry_count: int = 3,
+) -> tuple[str, pd.DataFrame]:
+    """通过 AkShare 新浪接口获取 ETF 日行情并转换为统一格式。"""
 
-    request = Request(
-        url,
-        headers={
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0 Safari/537.36"
-            ),
-            "Referer": "https://quote.eastmoney.com/",
-            "Accept": "application/json,text/plain,*/*",
-        },
-    )
+    # 额外增加 7 天用于覆盖闰年与日期边界；接口本身返回完整历史，日期截取在
+    # 成功解析后本地完成，因此不会改变 AkShare 的请求参数和解码流程。
+    lookback_days = int(DATA_LOOKBACK_YEARS * 365.25) + 7
+    begin_date = datetime.now(SHANGHAI_TIMEZONE) - timedelta(days=lookback_days)
+    sina_symbol = get_sina_symbol(code)
 
+    raw_frame: pd.DataFrame | None = None
     last_error: Exception | None = None
     for attempt in range(1, retry_count + 1):
         try:
-            with urlopen(request, timeout=20) as response:
-                # 接口返回 UTF-8 JSON；显式解码可避免不同系统默认编码造成问题。
-                return json.loads(response.read().decode("utf-8"))
-        except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as error:
+            # fund_etf_hist_sina 内部没有暴露 Session 参数。这里仅在单次调用
+            # 期间注入可用的 Chrome 指纹直连会话，让 AkShare 继续负责请求地址、
+            # JavaScript 解码和 DataFrame 构造；离开 with 后补丁会立即还原。
+            with patch(
+                "akshare.fund.fund_etf_sina.requests.get", direct_session.get
+            ):
+                raw_frame = ak.fund_etf_hist_sina(symbol=sina_symbol)
+            break
+        except Exception as error:
+            # AkShare 对底层 requests、JSON 解析和字段异常没有统一的公开异常
+            # 基类，因此只在第三方库调用边界捕获 Exception，并保留最后一次原因。
             last_error = error
             if attempt < retry_count:
-                # 只在失败时短暂退避，降低连续请求给服务端带来的压力。
                 time.sleep(attempt * 1.5)
 
-    raise RuntimeError(f"请求东方财富行情接口失败：{last_error}") from last_error
-
-
-def fetch_kline_data(code: str, period: PeriodConfig) -> tuple[str, pd.DataFrame]:
-    """获取一个周期的数据，并转换为 mplfinance 所需的 DataFrame。"""
-
-    response_data = request_json(build_request_url(code, period.klt))
-    if response_data.get("rc") != 0:
+    if raw_frame is None:
         raise RuntimeError(
-            f"东方财富接口返回异常，周期={period.display_name}，"
-            f"rc={response_data.get('rc')}，message={response_data.get('message', '')}"
-        )
+            f"AkShare 新浪接口获取基金 {code} 日K线失败：{last_error}"
+        ) from last_error
+    if raw_frame.empty:
+        raise RuntimeError(f"AkShare 新浪接口未返回基金 {code} 的日K线数据")
 
-    payload = response_data.get("data")
-    if not isinstance(payload, dict):
-        raise RuntimeError(f"未查询到基金 {code} 的{period.display_name}K线数据")
+    missing_columns = set(SINA_COLUMN_MAPPING).difference(raw_frame.columns)
+    if missing_columns:
+        missing_text = "、".join(sorted(missing_columns))
+        raise RuntimeError(f"AkShare 新浪日K线数据缺少字段：{missing_text}")
 
-    raw_klines = payload.get("klines")
-    if not isinstance(raw_klines, list) or not raw_klines:
-        raise RuntimeError(f"基金 {code} 没有可用的{period.display_name}K线数据")
+    frame = raw_frame[list(SINA_COLUMN_MAPPING)].rename(
+        columns=SINA_COLUMN_MAPPING
+    )
+    frame["Date"] = pd.to_datetime(frame["Date"], errors="coerce")
+    numeric_columns = [column for column in frame.columns if column != "Date"]
+    frame[numeric_columns] = frame[numeric_columns].apply(
+        pd.to_numeric, errors="coerce"
+    )
 
-    records: list[dict[str, Any]] = []
-    for raw_kline in raw_klines:
-        fields = str(raw_kline).split(",")
-        if len(fields) < 11:
-            # 单条脏数据不应导致整张图失败，字段不足时跳过并继续处理其余记录。
-            continue
-
-        try:
-            records.append(
-                {
-                    "Date": pd.to_datetime(fields[0], format="%Y-%m-%d"),
-                    "Open": float(fields[1]),
-                    "Close": float(fields[2]),
-                    "High": float(fields[3]),
-                    "Low": float(fields[4]),
-                    "Volume": float(fields[5]),
-                    "Amount": float(fields[6]),
-                    "Amplitude": float(fields[7]),
-                    "PctChange": float(fields[8]),
-                    "Change": float(fields[9]),
-                    "Turnover": float(fields[10]),
-                }
-            )
-        except (TypeError, ValueError):
-            # 个别字段为 "-" 或无法转换为数字时，该条记录无法用于绘图，直接忽略。
-            continue
-
-    if not records:
-        raise RuntimeError(f"基金 {code} 的{period.display_name}K线数据无法解析")
-
-    frame = pd.DataFrame.from_records(records).set_index("Date")
+    # 日期或 OHLCV 任一字段为空时，该行无法参与技术指标计算和 K 线绘制。
+    frame = frame.dropna(
+        subset=["Date", "Open", "Close", "High", "Low", "Volume"]
+    ).set_index("Date")
     frame = frame.sort_index().loc[~frame.index.duplicated(keep="last")]
-    fund_name = str(payload.get("name") or code)
-    return fund_name, frame
+    frame = frame.loc[frame.index >= pd.Timestamp(begin_date.date())]
+    if frame.empty:
+        raise RuntimeError(f"基金 {code} 的新浪日K线数据无法解析")
+
+    # fund_etf_hist_sina 不返回基金名称。这里使用代码作为稳定回退，避免仅为名称
+    # 再调用实时行情接口，从而增加一次与图表生成无关的网络失败风险。
+    return code, add_derived_market_columns(frame)
+
+
+def aggregate_period_frame(
+    daily_frame: pd.DataFrame, period: PeriodConfig
+) -> pd.DataFrame:
+    """把 AkShare 日行情按交易周或自然月聚合为标准 OHLCV。"""
+
+    if period.resample_rule is None:
+        return daily_frame.copy()
+
+    source = daily_frame.copy()
+    source["ActualDate"] = source.index
+    aggregated = source.resample(period.resample_rule).agg(
+        ActualDate=("ActualDate", "last"),
+        Open=("Open", "first"),
+        Close=("Close", "last"),
+        High=("High", "max"),
+        Low=("Low", "min"),
+        Volume=("Volume", "sum"),
+    )
+
+    # resample 生成的是周五或月末标签；改用该周期最后实际交易日，避免节假日
+    # 或未结束月份在图上显示未来日期。空周期没有 ActualDate，需要直接丢弃。
+    aggregated = aggregated.dropna(
+        subset=["ActualDate", "Open", "Close", "High", "Low", "Volume"]
+    ).set_index("ActualDate")
+    aggregated.index.name = "Date"
+    return add_derived_market_columns(aggregated)
 
 
 def select_display_range(frame: pd.DataFrame, period: PeriodConfig) -> pd.DataFrame:
@@ -252,7 +259,7 @@ def font_supports_required_chinese(font_path: Path) -> bool:
     DejaVu Sans，而该字体不包含中文。直接检查字符映射可以在绘图前排除这种情况。
     """
 
-    required_characters = "基金名称代码当前价格时间均线指标前复权日周月成交量含期万亿元"
+    required_characters = "基金名称代码当前价格时间均线指标不复权新浪日周月成交量含期万亿元"
     try:
         character_map = FT2Font(str(font_path)).get_charmap()
     except (OSError, RuntimeError):
@@ -545,7 +552,7 @@ def render_chart(
             (
                 f"ETF名称：{fund_name}    代码：{code}    "
                 f"当前价格：{latest['Close']:.3f}    时间：{latest_date}    "
-                f"周期：{period.display_name}K（前复权）"
+                f"周期：{period.display_name}K（新浪不复权）"
             ),
             ha="left",
             va="center",
@@ -612,12 +619,21 @@ def main() -> int:
         output_directory = Path(__file__).resolve().parent / "lines" / current_date / code
 
         print(f"使用中文字体：{selected_font}（{selected_font_path}）")
-        for period in PERIODS:
-            fund_name, complete_frame = fetch_kline_data(code, period)
 
-            # 日、周、月三个周期都先用接口返回的全部未抽样历史数据
-            # 计算 MA、成交量均线和 MACD，再截取各自的图形展示区间。这样既保留
-            # 2/4/6 年的清晰展示范围，又让首个可见点也能使用展示区间之前的数据。
+        # 东方财富路径的两轮端到端测试分别确认：系统代理会断开连接，标准
+        # requests 直连也会被远端主动关闭。该专用会话禁用环境代理并模拟
+        # Chrome，只作为 AkShare 新浪行情函数的底层传输层使用。
+        with Session(
+            impersonate="chrome", timeout=20, trust_env=False
+        ) as direct_session:
+            fund_name, daily_frame = fetch_daily_kline_data(direct_session, code)
+
+        for period in PERIODS:
+            complete_frame = aggregate_period_frame(daily_frame, period)
+
+            # 日、周、月三个周期都先用带预热区间数据计算 MA、成交量均线和
+            # MACD，再截取各自的图形展示区间。这样既保留 2/4/6 年的清晰
+            # 展示范围，又让首个可见点也能使用展示区间之前的数据。
             calculation_frame = add_technical_indicators(complete_frame)
             display_frame = select_display_range(calculation_frame, period)
             print_coverage_warning(display_frame, period, code)
@@ -635,7 +651,7 @@ def main() -> int:
                 f"已生成{period.display_name}K线：{output_path} "
                 f"（{display_frame.index.min():%Y-%m-%d} 至 "
                 f"{display_frame.index.max():%Y-%m-%d}；"
-                f"指标使用 {len(calculation_frame)} 根完整历史K线计算）"
+                f"指标使用 {len(calculation_frame)} 根含预热区间K线计算）"
             )
 
         return 0

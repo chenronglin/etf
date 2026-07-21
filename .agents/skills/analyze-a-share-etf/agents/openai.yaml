@@ -1,0 +1,4 @@
+interface:
+  display_name: "A股 ETF 多周期分析"
+  short_description: "获取三周期K线图，并依据威科夫理论输出A股ETF趋势与交易计划"
+  default_prompt: "使用 $analyze-a-share-etf 分析证券代码 159570。"
