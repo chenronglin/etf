@@ -543,7 +543,8 @@ def initialize_market_state(context, current_trade_index):
         count=count,
         end_date=context.previous_date,
         frequency='1d',
-        fields=['close']
+        fields=['close'],
+        fq='pre'
     )
     if history is None or len(history) < MARKET_MA_DAYS + 5:
         g.last_market_signal_date = normalize_date(context.previous_date)
@@ -611,7 +612,8 @@ def get_market_snapshot(as_of_date):
         count=MARKET_MA_DAYS + 10,
         end_date=as_of_date,
         frequency='1d',
-        fields=['close']
+        fields=['close'],
+        fq='pre'
     )
     if history is None or len(history) < MARKET_MA_DAYS + 5:
         return None
@@ -705,7 +707,8 @@ def get_defensive_bond_snapshot(as_of_date):
         count=DEFENSIVE_BOND_MA_DAYS + 10,
         end_date=as_of_date,
         frequency='1d',
-        fields=['close']
+        fields=['close'],
+        fq='pre'
     )
     if history is None or len(history) < DEFENSIVE_BOND_MA_DAYS + 5:
         return None
@@ -737,7 +740,8 @@ def initialize_defensive_state(context):
             count=count,
             end_date=context.previous_date,
             frequency='1d',
-            fields=['close']
+            fields=['close'],
+            fq='pre'
         )
     except Exception as error:
         log.warn('防御国债历史取数失败，初始防御底仓保持CASH：%s' % error)
@@ -868,6 +872,7 @@ def calculate_ranked_candidates(as_of_date, held_securities=()):
             end_date=as_of_date,
             frequency='1d',
             fields=['close', 'high', 'low', 'money', 'paused'],
+            fq='pre',
             panel=False
         )
     except Exception as error:
@@ -2186,7 +2191,8 @@ def check_position_risk(context, trigger_time, allow_trend_exit):
                     count=70,
                     end_date=context.previous_date,
                     frequency='1d',
-                    fields=['close', 'high', 'low']
+                    fields=['close', 'high', 'low'],
+                    fq='pre'
                 )
             except Exception as error:
                 log.warn('%s趋势行情不可用，仍执行成本止损：%s' % (security, error))
